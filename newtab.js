@@ -7,7 +7,7 @@
  * Minimal New Tab — newtab.js
  * ------------------------------------------------------------
  * 新标签页的核心逻辑：
- *   - 通过 chrome.bookmarks 读取书签栏
+ *   - 通过 chrome.bookmarks 读取书签栏（兼容同步 / 本地双存储模型）
  *   - 每个文件夹渲染成一张图标卡片
  *   - 支持折叠（15 个）和展开（31 个）
  *   - 跟随系统深浅色模式
@@ -176,6 +176,14 @@ const FALLBACK_FAVICON = 'data:image/svg+xml;utf8,' + encodeURIComponent(`<svg x
 /**
  * 读取书签栏，按文件夹分组返回。
  *
+ * 兼容 Chrome 新的身份模型：同步书签和本地书签会被拆成两个顶层
+ * 子树，此时树里可能出现两个 folderType 为 "bookmarks-bar" 的节点
+ *（syncing 分别为 true / false），而且 id 也不再固定。所以这里按
+ * folderType 收集所有书签栏，而不是写死 id "1"。
+ *
+ * 如果所有书签栏里都没有内容（例如书签在「其他书签」或
+ * 「移动设备书签」里），则退回到全部顶层根，避免整页空白。
+ *
  * 返回：
  *   {
  *     loose:  Array<BookmarkTreeNode> | null,
@@ -190,12 +198,10 @@ const FALLBACK_FAVICON = 'data:image/svg+xml;utf8,' + encodeURIComponent(`<svg x
 function collectGroups() {
     return new Promise(resolve => {
         chrome.bookmarks.getTree(tree => {
-            // id 为 "1" 的节点永远是书签栏
-            const bar = tree[0]?.children?.find(n => n.id === '1');
-            const nodes = bar?.children || [];
+            // 读取失败时按空树处理，避免页面一直停在 pending 状态
+            void chrome.runtime.lastError;
 
-            const groups = [];
-            const looseItems = [];
+            const roots = tree?.[0]?.children || [];
 
             /** 递归收集一个文件夹节点下所有书签。 */
             const flatten = folder => {
@@ -211,19 +217,40 @@ function collectGroups() {
                 return out;
             };
 
-            for (let i = 0; i < nodes.length; i++) {
-                const node = nodes[i];
-                if (node.url) {
-                    looseItems.push(node);
-                } else if (node.children) {
-                    const items = flatten(node);
-                    if (items.length) groups.push(items);
-                }
-            }
+            /** 从一组顶层根里收集散书签和文件夹组。 */
+            const collectFrom = topRoots => {
+                const groups = [];
+                const looseItems = [];
 
-            resolve({
-                loose: looseItems.length ? looseItems : null, groups
-            });
+                for (let r = 0; r < topRoots.length; r++) {
+                    const nodes = topRoots[r].children || [];
+                    for (let i = 0; i < nodes.length; i++) {
+                        const node = nodes[i];
+                        if (node.url) {
+                            looseItems.push(node);
+                        } else if (node.children) {
+                            const items = flatten(node);
+                            if (items.length) groups.push(items);
+                        }
+                    }
+                }
+
+                return {loose: looseItems.length ? looseItems : null, groups};
+            };
+
+            // 新版 Chrome：同步 / 本地各有一个书签栏，两个都要读
+            let bars = roots.filter(n => n.folderType === 'bookmarks-bar');
+            // 旧版 Chrome 没有 folderType，退回固定 id "1"
+            if (!bars.length) bars = roots.filter(n => n.id === '1');
+
+            let result = collectFrom(bars);
+            const count = (result.loose?.length || 0) +
+                result.groups.reduce((n, g) => n + g.length, 0);
+
+            // 书签栏是空的：退回到全部顶层根，至少把同步来的书签显示出来
+            if (!count) result = collectFrom(roots);
+
+            resolve(result);
         });
     });
 }
@@ -461,12 +488,35 @@ function makeFolder(items, order) {
     return section;
 }
 
+/** 空结果时的补读节奏（毫秒）：账号同步可能比首屏慢。 */
+const SETTLE_DELAYS = [1000, 3000, 7000];
+
+/** 渲染序号：并发渲染时让旧结果作废。 */
+let renderSeq = 0;
+
+/** 空结果补读用的定时器和重试次数。 */
+let settleTimer = null;
+let settleAttempts = 0;
+
+/** 结果为空时按退避再读几次，避免同步还没落地就停在空白页。 */
+function scheduleSettleCheck() {
+    if (settleAttempts >= SETTLE_DELAYS.length) return;
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => {
+        settleAttempts++;
+        renderBookmarks();
+    }, SETTLE_DELAYS[settleAttempts]);
+}
+
 /** 把所有书签卡片渲染到 content 容器里。 */
 async function renderBookmarks() {
     // 书签开关可能已在防抖等待期间被关掉，此时直接跳过
     if (!settings.showBookmarks) return;
 
+    // 多次渲染并发时，只让最后一次的 getTree 结果落到 DOM 上
+    const seq = ++renderSeq;
     const {loose, groups} = await collectGroups();
+    if (seq !== renderSeq || !settings.showBookmarks) return;
 
     const frag = document.createDocumentFragment();
     let order = 0;
@@ -476,12 +526,23 @@ async function renderBookmarks() {
         frag.appendChild(makeFolder(groups[i], order++));
     }
 
+    const hasCards = frag.childElementCount > 0;
+
     // 一次性替换全部内容：清空 + 插入，只触发一次 reflow
     content.textContent = '';
     content.appendChild(frag);
 
     // 等布局稳定后再测量尺寸
     requestAnimationFrame(fitContent);
+
+    if (hasCards) {
+        // 已经画出内容，取消还没执行的补读
+        settleAttempts = 0;
+        clearTimeout(settleTimer);
+    } else {
+        // 可能是账号同步还没完成，过一会儿再读
+        scheduleSettleCheck();
+    }
 }
 
 
@@ -531,6 +592,10 @@ async function apply() {
         content.hidden = true;
         content.textContent = '';
         content.style.zoom = '';
+        // 关掉开关后不再补读；同时让还在路上的渲染作废
+        clearTimeout(settleTimer);
+        settleAttempts = 0;
+        renderSeq++;
     }
 }
 
@@ -540,6 +605,34 @@ async function apply() {
  * ---------------------------------------------------------- */
 
 (async () => {
+    // 先注册书签事件，再读第一遍：账号同步可能在页面启动阶段就把
+    // 书签写进模型，晚注册会漏掉这批变更。
+    let bookmarkTimer = null;
+    const refresh = () => {
+        if (!settings.showBookmarks) return;
+        clearTimeout(bookmarkTimer);
+        bookmarkTimer = setTimeout(renderBookmarks, 400);
+    };
+
+    // 四个增量事件都走同一个防抖刷新
+    const bookmarkEvents = [
+        chrome.bookmarks.onCreated,
+        chrome.bookmarks.onRemoved,
+        chrome.bookmarks.onChanged,
+        chrome.bookmarks.onMoved,
+    ];
+    for (let i = 0; i < bookmarkEvents.length; i++) {
+        bookmarkEvents[i].addListener(refresh);
+    }
+
+    // 批量导入 / 同步结束时 Chrome 会发这个事件，收尾再读一次
+    if (chrome.bookmarks.onImportEnded) {
+        chrome.bookmarks.onImportEnded.addListener(refresh);
+    }
+    if (chrome.bookmarks.onChildrenReordered) {
+        chrome.bookmarks.onChildrenReordered.addListener(refresh);
+    }
+
     settings = await loadSettings();
     await apply();
 
@@ -587,18 +680,4 @@ async function apply() {
             gear.classList.remove('open');
         }
     });
-
-    // 书签变化时重新渲染（防抖）
-    let bookmarkTimer = null;
-    const refresh = () => {
-        if (!settings.showBookmarks) return;
-        clearTimeout(bookmarkTimer);
-        bookmarkTimer = setTimeout(renderBookmarks, 400);
-    };
-
-    // 四个书签事件都走同一个防抖刷新
-    const bookmarkEvents = [chrome.bookmarks.onCreated, chrome.bookmarks.onRemoved, chrome.bookmarks.onChanged, chrome.bookmarks.onMoved,];
-    for (let i = 0; i < bookmarkEvents.length; i++) {
-        bookmarkEvents[i].addListener(refresh);
-    }
 })();
