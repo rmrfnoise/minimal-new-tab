@@ -8,7 +8,7 @@
  * ------------------------------------------------------------
  * 新标签页的核心逻辑：
  *   - 通过 chrome.bookmarks 读取书签栏（兼容同步 / 本地双存储模型）
- *   - 每个文件夹渲染成一张图标卡片
+ *   - 每个文件夹渲染成一张带名称的书签列表
  *   - 支持折叠（15 个）和展开（31 个）
  *   - 跟随系统深浅色模式
  *   - 整体缩放内容，保证永不出现滚动条
@@ -35,8 +35,7 @@ const COLLAPSED_MAX = 15;
 
 /**
  * 文件夹展开时最多显示的书签数。
- * 31 个书签 + 1 个 "×" 按钮 = 32 格，恰好 4 行（每行 8 个），
- * 保证切换按钮不会单独占一行。
+ * 列表布局下每行一个书签，展开后卡片会比较高，保留原有上限。
  */
 const EXPANDED_MAX = 31;
 
@@ -187,7 +186,7 @@ const FALLBACK_FAVICON = 'data:image/svg+xml;utf8,' + encodeURIComponent(`<svg x
  * 返回：
  *   {
  *     loose:  Array<BookmarkTreeNode> | null,
- *     groups: Array<Array<BookmarkTreeNode>>
+ *     groups: Array<{title: string, items: Array<BookmarkTreeNode>}>
  *   }
  *
  * 说明：
@@ -230,7 +229,9 @@ function collectGroups() {
                             looseItems.push(node);
                         } else if (node.children) {
                             const items = flatten(node);
-                            if (items.length) groups.push(items);
+                            if (items.length) {
+                                groups.push({title: node.title || '', items});
+                            }
                         }
                     }
                 }
@@ -245,7 +246,7 @@ function collectGroups() {
 
             let result = collectFrom(bars);
             const count = (result.loose?.length || 0) +
-                result.groups.reduce((n, g) => n + g.length, 0);
+                result.groups.reduce((n, g) => n + g.items.length, 0);
 
             // 书签栏是空的：退回到全部顶层根，至少把同步来的书签显示出来
             if (!count) result = collectFrom(roots);
@@ -292,6 +293,13 @@ function makeItem(bm) {
     });
 
     a.appendChild(img);
+
+    // 书签名称：图标下方一行，超长由 CSS 省略
+    const name = document.createElement('span');
+    name.className = 'item-name';
+    name.textContent = bm.title || bm.url;
+    a.appendChild(name);
+
     return a;
 }
 
@@ -330,7 +338,7 @@ function applyExpanded(grid, expanded) {
     btn.classList.remove('collapsed');
 
     if (expanded) {
-        btn.textContent = '×';
+        btn.textContent = '收起';
 
         const hidden = total - EXPANDED_MAX;
         if (hidden > 0) {
@@ -474,11 +482,20 @@ function setupFolder(grid, items) {
 }
 
 /** 根据一组书签创建一张文件夹卡片。 */
-function makeFolder(items, order) {
+function makeFolder(items, order, title = '') {
     const section = document.createElement('section');
     section.className = 'folder';
     // 按顺序错开入场动画，产生层叠效果
     section.style.animationDelay = `${order * 55}ms`;
+
+    // 文件夹名称：超长时 CSS 省略显示，hover 可看完整名称
+    if (title) {
+        const name = document.createElement('h2');
+        name.className = 'folder-name';
+        name.textContent = title;
+        name.title = title;
+        section.appendChild(name);
+    }
 
     const grid = document.createElement('div');
     grid.className = 'folder-items';
@@ -508,7 +525,36 @@ function scheduleSettleCheck() {
     }, SETTLE_DELAYS[settleAttempts]);
 }
 
-/** 把所有书签卡片渲染到 content 容器里。 */
+/* 分列参数：与 CSS 里的 --card-w、.content 的 gap / max-width 保持一致。 */
+const CARD_W = 288;
+const COL_GAP = 12;
+const MAX_COLS = 4;
+const CONTENT_MAX_W = 1200;
+
+/** 当前列数和卡片数，resize 时用来判断是否需要重排。 */
+let currentCols = 0;
+let renderedCards = 0;
+
+/** 根据窗口宽度和卡片数量，决定分成几列。 */
+function columnCount(cardCount) {
+    const stageStyle = getComputedStyle(stage);
+    const padX = parseFloat(stageStyle.paddingLeft) + parseFloat(stageStyle.paddingRight);
+    const avail = Math.min(CONTENT_MAX_W, stage.clientWidth - padX);
+    const fit = Math.floor((avail + COL_GAP) / (CARD_W + COL_GAP));
+    return Math.max(1, Math.min(MAX_COLS, fit, cardCount));
+}
+
+/**
+ * 粗略估算卡片高度，用来把卡片分到当前最矮的一列。
+ * 数值对应 CSS：上下 padding 24 + 标题约 23 + 每行 30。
+ */
+function estimateCardHeight(card) {
+    const total = card.querySelectorAll('a.item').length;
+    const rows = Math.min(total, COLLAPSED_MAX);
+    return 47 + rows * 30 + (total > COLLAPSED_MAX ? 30 : 0);
+}
+
+/** 把所有书签卡片按列渲染到 content 容器里。 */
 async function renderBookmarks() {
     // 书签开关可能已在防抖等待期间被关掉，此时直接跳过
     if (!settings.showBookmarks) return;
@@ -518,15 +564,48 @@ async function renderBookmarks() {
     const {loose, groups} = await collectGroups();
     if (seq !== renderSeq || !settings.showBookmarks) return;
 
-    const frag = document.createDocumentFragment();
-    let order = 0;
-
-    if (loose) frag.appendChild(makeFolder(loose, order++));
+    const cards = [];
+    if (loose) cards.push(makeFolder(loose, cards.length));
     for (let i = 0; i < groups.length; i++) {
-        frag.appendChild(makeFolder(groups[i], order++));
+        const group = groups[i];
+        cards.push(makeFolder(group.items, cards.length, group.title));
     }
 
-    const hasCards = frag.childElementCount > 0;
+    // 没有书签：清空，并等账号同步补读
+    if (!cards.length) {
+        content.textContent = '';
+        currentCols = 0;
+        renderedCards = 0;
+        requestAnimationFrame(fitContent);
+        scheduleSettleCheck();
+        return;
+    }
+
+    // 分列：先铺满各列，再往当前最矮的列追加，避免行与行之间留空
+    const cols = columnCount(cards.length);
+    const frag = document.createDocumentFragment();
+    const columns = [];
+    const heights = [];
+
+    for (let c = 0; c < cols; c++) {
+        const col = document.createElement('div');
+        col.className = 'column';
+        columns.push(col);
+        heights.push(0);
+        frag.appendChild(col);
+    }
+
+    for (let i = 0; i < cards.length; i++) {
+        let best = 0;
+        for (let c = 1; c < cols; c++) {
+            if (heights[c] < heights[best]) best = c;
+        }
+        columns[best].appendChild(cards[i]);
+        heights[best] += estimateCardHeight(cards[i]);
+    }
+
+    currentCols = cols;
+    renderedCards = cards.length;
 
     // 一次性替换全部内容：清空 + 插入，只触发一次 reflow
     content.textContent = '';
@@ -535,14 +614,9 @@ async function renderBookmarks() {
     // 等布局稳定后再测量尺寸
     requestAnimationFrame(fitContent);
 
-    if (hasCards) {
-        // 已经画出内容，取消还没执行的补读
-        settleAttempts = 0;
-        clearTimeout(settleTimer);
-    } else {
-        // 可能是账号同步还没完成，过一会儿再读
-        scheduleSettleCheck();
-    }
+    // 已经画出内容，取消还没执行的补读
+    settleAttempts = 0;
+    clearTimeout(settleTimer);
 }
 
 
@@ -651,11 +725,18 @@ async function apply() {
         darkQuery.addListener(onSchemeChange);   // 老版本浏览器
     }
 
-    // 窗口大小变化后重新适配布局（防抖）
+    // 窗口大小变化：列数变了就重新分列，否则只重新适配尺寸
     let resizeTimer = null;
     window.addEventListener('resize', () => {
         clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(fitContent, 120);
+        resizeTimer = setTimeout(() => {
+            if (settings.showBookmarks && renderedCards &&
+                columnCount(renderedCards) !== currentCols) {
+                renderBookmarks();
+            } else {
+                fitContent();
+            }
+        }, 120);
     });
 
     // 设置弹窗开关

@@ -26,11 +26,9 @@
     --switch-bg: rgba(0, 0, 0, .15);
     --switch-on: #3b82f6;
 
-    /* 网格尺寸：改这几个值可以调整书签的密度 */
-    --item-w: 30px;
-    --item-h: 32px;
-    --item-gap: 2px;
-    --items-per-row: 8;
+    /* 卡片宽度：决定列宽，也影响一行能放几列 */
+    --card-w: 288px;
+    --row-h: 30px;
 
     /* 所有布局过渡共用的缓动函数 */
     --ease: cubic-bezier(.4, 0, .2, 1);
@@ -72,13 +70,21 @@ body {
 
 .content {
     display: flex;
-    flex-wrap: wrap;
     justify-content: center;
     align-items: flex-start;
     gap: 12px;
     width: 100%;
-    max-width: 900px;
+    max-width: 1200px;
     transform-origin: center center; /* fit-to-viewport 缩放的锚点 */
+}
+
+/* 一列：卡片在列内垂直排列，列与列之间互不影响 */
+.column {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 var(--card-w);
+    gap: 12px;
+    min-width: 0;
 }
 
 .content[hidden] {
@@ -89,7 +95,7 @@ body {
  * 文件夹卡片
  * ---------------------------------------------------------- */
 .folder {
-    width: fit-content;
+    width: 100%;
     padding: 12px;
     border-radius: 14px;
     background: var(--card-bg);
@@ -117,45 +123,56 @@ body {
     transition: none !important;
 }
 
+/* 文件夹名称：与卡片同宽，名称过长时省略显示 */
+.folder-name {
+    max-width: 100%;
+    margin: 0 0 8px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: .02em;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
 /* ------------------------------------------------------------
- * 书签格
+ * 书签列表
  * ---------------------------------------------------------- */
 .folder-items {
     display: flex;
-    flex-wrap: wrap;
-    max-width: calc(
-            var(--items-per-row) * var(--item-w) +
-            var(--items-per-row) * var(--item-gap)
-    );
+    flex-direction: column;
 }
 
 .item {
     flex: 0 0 auto;
-    width: var(--item-w);
-    height: var(--item-h);
-    margin: calc(var(--item-gap) / 2);
-    padding: 0;
+    width: 100%;
+    height: var(--row-h);
+    margin: 0;
+    padding: 3px 6px;
     display: flex;
+    flex-direction: row;
     align-items: center;
-    justify-content: center;
-    border-radius: 8px;
+    justify-content: flex-start;
+    gap: 8px;
+    border-radius: 6px;
     text-decoration: none;
     color: inherit;
     overflow: hidden;
-    transition: width .3s var(--ease),
-    margin .3s var(--ease),
+    transition: margin .3s var(--ease),
     opacity .22s var(--ease),
     transform .3s var(--ease),
     background .16s ease;
 }
 
-/* 折叠状态下隐藏的书签：完全收起，不占布局空间 */
+/* 折叠状态下隐藏的书签：高度收为 0，不占布局空间 */
 .item.collapsed {
-    width: 0;
+    height: 0;
     margin: 0;
     padding: 0;
     opacity: 0;
-    transform: scale(.6);
+    transform: scale(.97);
     pointer-events: none;
 }
 
@@ -163,7 +180,12 @@ a.item:hover {
     background: var(--item-hover);
 }
 
+a.item:hover .item-name {
+    color: var(--fg);
+}
+
 .item img {
+    flex: none;
     width: 20px;
     height: 20px;
     border-radius: 5px;
@@ -171,10 +193,26 @@ a.item:hover {
     display: block;
 }
 
-/* "+N" / "×" 切换按钮，共用 .item 的布局 */
+/* 书签名称：紧跟在图标右侧，占据剩余宽度；完整名称在 title 里 */
+.item-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 11px;
+    line-height: 1.2;
+    font-weight: 400;
+    letter-spacing: 0;
+    color: var(--fg-muted);
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* "+N" / "收起" 切换按钮，共用 .item 的布局 */
 .item.more {
     appearance: none;
     -webkit-appearance: none;
+    justify-content: center;
     border: none;
     background: transparent;
     font-family: inherit;
@@ -191,7 +229,8 @@ a.item:hover {
 
 /* 展开后还有书签未显示时的提示行 */
 .more-hint {
-    flex: 0 0 100%;
+    flex: none;
+    width: 100%;
     margin: 8px 0 0;
     text-align: center;
     font-size: 10px;
