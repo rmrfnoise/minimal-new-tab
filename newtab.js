@@ -710,6 +710,11 @@ async function renderBookmarks(options = {}) {
         heights[best] += estimateCardHeight(cards[i]);
     }
 
+    // 第一次画出内容：保留入场动画。
+    // 之后的重建（同步把新书签写进模型等）：直接替换，不再重放动画，
+    // 否则每张卡片重新上浮，看起来就像书签又加载了一遍。
+    const isFirstPaint = !renderedCards;
+
     currentCols = cols;
     renderedCards = cards.length;
     renderedSignature = signature;
@@ -717,8 +722,11 @@ async function renderBookmarks(options = {}) {
     // 一次性替换全部内容：清空 + 插入，只触发一次 reflow
     content.textContent = '';
     content.appendChild(frag);
-    // 之后的重建不再重放入场动画
-    content.classList.add('settled');
+
+    // settled 必须在插入后的同一个任务里设置：这一帧的样式计算就会带上它。
+    // 首次渲染不设，rise 正常播放；后续重建设上，避免重放动画。
+    if (isFirstPaint) content.classList.remove('settled');
+    else content.classList.add('settled');
 
     // 等布局稳定后再测量尺寸
     requestAnimationFrame(fitContent);
