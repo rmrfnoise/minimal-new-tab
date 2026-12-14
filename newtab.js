@@ -17,6 +17,7 @@
  *   - el.hidden / classList 等原生属性访问（比 setAttribute 快）
  *   - DocumentFragment 批量插入 DOM（只触发一次 reflow）
  *   - for 循环代替 forEach（避免每次迭代的函数调用开销）
+ *   - 内容签名去重：数据没变就不重建 DOM
  * ============================================================ */
 
 
@@ -197,10 +198,14 @@ const FALLBACK_FAVICON = 'data:image/svg+xml;utf8,' + encodeURIComponent(`<svg x
 function collectGroups() {
     return new Promise(resolve => {
         chrome.bookmarks.getTree(tree => {
-            // 读取失败时按空树处理，避免页面一直停在 pending 状态
-            void chrome.runtime.lastError;
+            // 读取失败时返回 null，交给调用方保留现状并重试。
+            // 不能伪装成空树：那会把已经画好的内容清掉，闪一下再回来。
+            if (chrome.runtime.lastError || !tree) {
+                resolve(null);
+                return;
+            }
 
-            const roots = tree?.[0]?.children || [];
+            const roots = tree[0]?.children || [];
 
             /** 递归收集一个文件夹节点下所有书签。 */
             const flatten = folder => {
@@ -508,6 +513,13 @@ function makeFolder(items, order, title = '') {
 /** 空结果时的补读节奏（毫秒）：账号同步可能比首屏慢。 */
 const SETTLE_DELAYS = [1000, 3000, 7000];
 
+/**
+ * 已经画出卡片后遇到空结果时的复核延迟。
+ * 空树可能只是同步正在改写模型的瞬时中间态（或者读取失败），
+ * 直接清空会让整页闪一下，所以先隔一会儿确认再清。
+ */
+const EMPTY_CONFIRM_DELAY = 300;
+
 /** 渲染序号：并发渲染时让旧结果作废。 */
 let renderSeq = 0;
 
@@ -515,14 +527,66 @@ let renderSeq = 0;
 let settleTimer = null;
 let settleAttempts = 0;
 
+/** 空结果复核定时器。 */
+let confirmTimer = null;
+
+/**
+ * 把书签数据压成一个字符串，用来判断内容是否真的变了。
+ * 每次重复渲染都会重建 DOM 并重放入场动画，看起来就像书签又加载
+ * 了一遍，所以数据没变时直接跳过绘制。
+ */
+function signatureOf(loose, groups) {
+    const parts = [];
+    if (loose) {
+        for (let i = 0; i < loose.length; i++) {
+            const n = loose[i];
+            parts.push(n.id, n.url, n.title || '');
+        }
+    }
+    for (let g = 0; g < groups.length; g++) {
+        const group = groups[g];
+        parts.push('◆', group.title);
+        const items = group.items;
+        for (let i = 0; i < items.length; i++) {
+            const n = items[i];
+            parts.push(n.id, n.url, n.title || '');
+        }
+    }
+    return parts.join('\u0001');
+}
+
+/** 只取消待执行的补读 / 复核，不动退避计数。 */
+function clearReadTimers() {
+    clearTimeout(settleTimer);
+    settleTimer = null;
+    clearTimeout(confirmTimer);
+    confirmTimer = null;
+}
+
+/** 内容已经画好：取消补读，并重置退避计数。 */
+function cancelRetries() {
+    clearReadTimers();
+    settleAttempts = 0;
+}
+
 /** 结果为空时按退避再读几次，避免同步还没落地就停在空白页。 */
 function scheduleSettleCheck() {
     if (settleAttempts >= SETTLE_DELAYS.length) return;
     clearTimeout(settleTimer);
     settleTimer = setTimeout(() => {
+        settleTimer = null;
         settleAttempts++;
         renderBookmarks();
     }, SETTLE_DELAYS[settleAttempts]);
+}
+
+/** 已显示卡片时拿到空结果：先快速复核一次，仍为空才真的清空。 */
+function scheduleEmptyConfirm() {
+    clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(() => {
+        confirmTimer = null;
+        renderBookmarks({confirmEmpty: true});
+    }, EMPTY_CONFIRM_DELAY);
 }
 
 /* 分列参数：与 CSS 里的 --card-w、.content 的 gap / max-width 保持一致。 */
@@ -534,6 +598,9 @@ const CONTENT_MAX_W = 1200;
 /** 当前列数和卡片数，resize 时用来判断是否需要重排。 */
 let currentCols = 0;
 let renderedCards = 0;
+
+/** 上次真正画到页面上的内容签名，用来跳过数据未变的重复渲染。 */
+let renderedSignature = '';
 
 /** 根据窗口宽度和卡片数量，决定分成几列。 */
 function columnCount(cardCount) {
@@ -554,31 +621,70 @@ function estimateCardHeight(card) {
     return 47 + rows * 30 + (total > COLLAPSED_MAX ? 30 : 0);
 }
 
-/** 把所有书签卡片按列渲染到 content 容器里。 */
-async function renderBookmarks() {
+/**
+ * 把所有书签卡片按列渲染到 content 容器里。
+ *
+ * 启动阶段这个方法会被调用多次（首次加载、空结果补读、同步事件
+ * 防抖刷新、窗口 resize 重排），所以有两条重要规则：
+ *   - 数据没变就不重建 DOM，否则入场动画重放，看起来像书签又加载了一遍；
+ *   - 空结果先复核，别把已经画好的内容清掉。
+ *
+ * options.force       窗口宽度变了，必须重排（即使数据没变）
+ * options.confirmEmpty 这是对空结果的复核：仍为空就真的清空
+ */
+async function renderBookmarks(options = {}) {
+    const {force = false, confirmEmpty = false} = options;
+
     // 书签开关可能已在防抖等待期间被关掉，此时直接跳过
     if (!settings.showBookmarks) return;
 
     // 多次渲染并发时，只让最后一次的 getTree 结果落到 DOM 上
     const seq = ++renderSeq;
-    const {loose, groups} = await collectGroups();
+    const data = await collectGroups();
     if (seq !== renderSeq || !settings.showBookmarks) return;
+
+    // 读取失败：保留现有内容，稍后重试。不能当成「没有书签」清空。
+    if (!data) {
+        if (renderedCards) scheduleEmptyConfirm();
+        else scheduleSettleCheck();
+        return;
+    }
+
+    const {loose, groups} = data;
+
+    // 没有书签
+    if (!loose && !groups.length) {
+        // 已经画出卡片：可能只是同步改写模型的瞬时中间态，先复核一次
+        if (renderedCards && !confirmEmpty) {
+            scheduleEmptyConfirm();
+            return;
+        }
+
+        // 确实没有书签：清空，并等账号同步补读
+        content.textContent = '';
+        content.classList.remove('settled');
+        renderedSignature = '';
+        currentCols = 0;
+        renderedCards = 0;
+        requestAnimationFrame(fitContent);
+        clearReadTimers();
+        scheduleSettleCheck();
+        return;
+    }
+
+    // 数据没变：不动 DOM（重建会重放入场动画、重新加载 favicon）
+    const signature = signatureOf(loose, groups);
+    if (!force && renderedCards && signature === renderedSignature) {
+        cancelRetries();
+        requestAnimationFrame(fitContent);
+        return;
+    }
 
     const cards = [];
     if (loose) cards.push(makeFolder(loose, cards.length));
     for (let i = 0; i < groups.length; i++) {
         const group = groups[i];
         cards.push(makeFolder(group.items, cards.length, group.title));
-    }
-
-    // 没有书签：清空，并等账号同步补读
-    if (!cards.length) {
-        content.textContent = '';
-        currentCols = 0;
-        renderedCards = 0;
-        requestAnimationFrame(fitContent);
-        scheduleSettleCheck();
-        return;
     }
 
     // 分列：先铺满各列，再往当前最矮的列追加，避免行与行之间留空
@@ -606,17 +712,19 @@ async function renderBookmarks() {
 
     currentCols = cols;
     renderedCards = cards.length;
+    renderedSignature = signature;
 
     // 一次性替换全部内容：清空 + 插入，只触发一次 reflow
     content.textContent = '';
     content.appendChild(frag);
+    // 之后的重建不再重放入场动画
+    content.classList.add('settled');
 
     // 等布局稳定后再测量尺寸
     requestAnimationFrame(fitContent);
 
     // 已经画出内容，取消还没执行的补读
-    settleAttempts = 0;
-    clearTimeout(settleTimer);
+    cancelRetries();
 }
 
 
@@ -665,10 +773,13 @@ async function apply() {
     } else {
         content.hidden = true;
         content.textContent = '';
+        content.classList.remove('settled');
         content.style.zoom = '';
+        renderedSignature = '';
+        currentCols = 0;
+        renderedCards = 0;
         // 关掉开关后不再补读；同时让还在路上的渲染作废
-        clearTimeout(settleTimer);
-        settleAttempts = 0;
+        cancelRetries();
         renderSeq++;
     }
 }
@@ -732,7 +843,8 @@ async function apply() {
         resizeTimer = setTimeout(() => {
             if (settings.showBookmarks && renderedCards &&
                 columnCount(renderedCards) !== currentCols) {
-                renderBookmarks();
+                // 列数变了必须重排：数据没变也要重绘
+                renderBookmarks({force: true});
             } else {
                 fitContent();
             }

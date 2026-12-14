@@ -117,6 +117,12 @@ body {
     }
 }
 
+/* 首次出现之后不再重放入场动画：否则同步 / 补读引起的重建
+   会看起来像“书签又加载了一遍”。 */
+.content.settled .folder {
+    animation: none;
+}
+
 /* 测量目标高度时，临时禁用卡片及内部元素的所有过渡 */
 .folder.no-anim,
 .folder.no-anim .item {
