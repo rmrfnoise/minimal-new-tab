@@ -1,8 +1,8 @@
 /* ============================================================
  * Minimal New Tab — newtab.css
  * ------------------------------------------------------------
- * 所有颜色都由 CSS 变量驱动，运行时由 newtab.js 根据系统
- * 深浅色模式更新。
+ * 所有颜色都由 CSS 变量驱动，深浅色通过 prefers-color-scheme
+ * 媒体查询切换，不需要 JS 参与。
  * ============================================================ */
 
 * {
@@ -13,7 +13,6 @@
  * 设计令牌
  * ---------------------------------------------------------- */
 :root {
-    /* 颜色：由 applyBg() 在运行时覆盖 */
     --bg: #ffffff;
     --fg: #202124;
     --fg-muted: rgba(0, 0, 0, .5);
@@ -34,8 +33,24 @@
     --ease: cubic-bezier(.4, 0, .2, 1);
 }
 
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #3C3C3C;
+        --fg: #eaeaf0;
+        --fg-muted: rgba(255, 255, 255, .5);
+        --card-bg: rgba(255, 255, 255, .04);
+        --card-border: rgba(255, 255, 255, .07);
+        --item-hover: rgba(255, 255, 255, .09);
+        --panel-bg: rgba(36, 36, 38, .78);
+        --panel-border: rgba(255, 255, 255, .12);
+        --panel-shadow: 0 24px 60px rgba(0, 0, 0, .55);
+        --switch-bg: rgba(255, 255, 255, .2);
+    }
+}
+
 html {
     height: 100%;
+    color-scheme: light dark;
 }
 
 body {
@@ -75,7 +90,6 @@ body {
     gap: 12px;
     width: 100%;
     max-width: 1200px;
-    transform-origin: center center; /* fit-to-viewport 缩放的锚点 */
 }
 
 /* 普通卡片的分列容器：保持原来的瀑布流排布 */
@@ -110,8 +124,6 @@ body {
     background: var(--card-bg);
     border: 1px solid var(--card-border);
     animation: rise .5s cubic-bezier(.2, .7, .3, 1.1) backwards;
-    transition: width .3s var(--ease),
-    height .3s var(--ease);
     overflow: hidden;
 }
 
@@ -130,12 +142,6 @@ body {
    会看起来像“书签又加载了一遍”。 */
 .content.settled .folder {
     animation: none;
-}
-
-/* 测量目标高度时，临时禁用卡片及内部元素的所有过渡 */
-.folder.no-anim,
-.folder.no-anim .item {
-    transition: none !important;
 }
 
 /* 文件夹名称：与卡片同宽，名称过长时省略显示 */
@@ -162,7 +168,6 @@ body {
 
 /* 长列表：整行宽卡，内部横向铺开，避免一根过高的竖列 */
 .folder.wide {
-    width: 100%;
     max-width: calc(var(--card-w) * 4 + 12px * 3);
 }
 
@@ -197,7 +202,9 @@ body {
     transition: margin .3s var(--ease),
     opacity .22s var(--ease),
     transform .3s var(--ease),
-    background .16s ease;
+    background .16s ease,
+    height .3s var(--ease),
+    padding .3s var(--ease);
 }
 
 /* 折叠状态下隐藏的书签：高度收为 0，不占布局空间 */
@@ -245,7 +252,6 @@ a.item:hover .item-name {
 /* "+N" / "收起" 切换按钮，共用 .item 的布局 */
 .item.more {
     appearance: none;
-    -webkit-appearance: none;
     justify-content: center;
     border: none;
     background: transparent;
@@ -434,4 +440,239 @@ a.item:hover .item-name {
 
 .switch input:checked ~ .switch-track .switch-thumb {
     transform: translateX(18px);
+}
+
+/* ------------------------------------------------------------
+ * 排列方式切换（设置面板里的 Grid / Fan）
+ * ---------------------------------------------------------- */
+.segmented {
+    display: flex;
+    padding: 2px;
+    border-radius: 9px;
+    background: var(--switch-bg);
+}
+
+.seg {
+    appearance: none;
+    border: 0;
+    border-radius: 7px;
+    padding: 4px 12px;
+    background: transparent;
+    color: var(--fg-muted);
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background .16s ease, color .16s ease;
+}
+
+.seg:hover {
+    color: var(--fg);
+}
+
+.seg[aria-pressed="true"] {
+    background: var(--bg);
+    color: var(--fg);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .12);
+}
+
+/* ------------------------------------------------------------
+ * 方式二（Fan）：文件夹节点网格 + 放射视图
+ * ---------------------------------------------------------- */
+.scene {
+    position: relative;
+    width: 100%;
+    height: calc(100vh - 96px); /* 与 #stage 的上下 padding 对应 */
+}
+
+.nodes-layer,
+.fan-layer {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+}
+
+.nodes-layer > .nodes,
+.fan-layer > .fan {
+    pointer-events: auto;
+}
+
+.nodes {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-content: center;
+    gap: 8px;
+    width: 100%;
+    max-width: 900px;
+}
+
+.node {
+    width: 104px;
+    height: 92px;
+    padding: 14px 8px 10px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    border: 0;
+    border-radius: 12px;
+    background: transparent;
+    color: inherit;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background .16s ease;
+}
+
+.node:hover {
+    background: var(--item-hover);
+}
+
+.node:focus-visible {
+    outline: 2px solid var(--switch-on);
+    outline-offset: 2px;
+}
+
+.node > svg,
+.node > img {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    object-fit: contain;
+}
+
+.node > svg {
+    color: var(--fg-muted);
+}
+
+.node-name {
+    max-width: 100%;
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--fg-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: color .16s ease;
+}
+
+.node:hover .node-name {
+    color: var(--fg);
+}
+
+.fan {
+    position: relative;
+    flex: none;
+    transform-origin: center center;
+}
+
+.fan-origin {
+    position: absolute;
+    width: 0;
+    height: 0;
+}
+
+.fan-node {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform: translate(-50%, -50%);
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    transition: background-color .32s ease, border-color .32s ease;
+}
+
+/* 节点刚从网格位置起飞 / 即将落回时，先不要卡片底色 */
+.fan-node.entering {
+    background-color: transparent;
+    border-color: transparent;
+}
+
+.fan-item {
+    position: absolute;
+    left: 0;
+    top: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 28px;
+    max-width: 220px;
+    padding: 0 10px;
+    border-radius: 8px;
+    background: var(--card-bg);
+    border: 1px solid var(--card-border);
+    color: var(--fg-muted);
+    text-decoration: none;
+    font-size: 11px;
+    white-space: nowrap;
+    transform: translate(var(--x), var(--y)) translate(-50%, -50%);
+    animation: fanOut .45s var(--ease) backwards;
+    animation-delay: calc(var(--i) * 14ms);
+    transition: background .16s ease, color .16s ease;
+}
+
+.fan-item:hover {
+    background: var(--item-hover);
+    color: var(--fg);
+}
+
+.fan-item img {
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    object-fit: contain;
+}
+
+.fan-item span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.fan.closing .fan-item {
+    animation: fanIn .34s var(--ease) both;
+    animation-delay: calc(var(--i) * 9ms);
+}
+
+.fan.closing .fan-more {
+    opacity: 0;
+    transition: opacity .2s ease;
+}
+
+.fan-more {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transform: translate(var(--x), var(--y)) translate(-50%, -50%);
+    color: var(--fg-muted);
+    font-size: 10px;
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+@keyframes fanOut {
+    from {
+        opacity: 0;
+        transform: translate(0px, 0px) translate(-50%, -50%) scale(.2);
+    }
+    to {
+        opacity: 1;
+        transform: translate(var(--x), var(--y)) translate(-50%, -50%) scale(1);
+    }
+}
+
+@keyframes fanIn {
+    from {
+        opacity: 1;
+        transform: translate(var(--x), var(--y)) translate(-50%, -50%) scale(1);
+    }
+    to {
+        opacity: 0;
+        transform: translate(0px, 0px) translate(-50%, -50%) scale(.2);
+    }
 }
