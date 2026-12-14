@@ -70,12 +70,21 @@ body {
 
 .content {
     display: flex;
-    justify-content: center;
-    align-items: flex-start;
+    flex-direction: column;
+    align-items: center;
     gap: 12px;
     width: 100%;
     max-width: 1200px;
     transform-origin: center center; /* fit-to-viewport 缩放的锚点 */
+}
+
+/* 普通卡片的分列容器：保持原来的瀑布流排布 */
+.columns {
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    gap: 12px;
+    width: 100%;
 }
 
 /* 一列：卡片在列内垂直排列，列与列之间互不影响 */
@@ -149,6 +158,25 @@ body {
 .folder-items {
     display: flex;
     flex-direction: column;
+}
+
+/* 长列表：整行宽卡，内部横向铺开，避免一根过高的竖列 */
+.folder.wide {
+    width: 100%;
+    max-width: calc(var(--card-w) * 4 + 12px * 3);
+}
+
+.folder.wide .folder-items {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    column-gap: 12px;
+    row-gap: 0;
+}
+
+/* "+N" 按钮和溢出提示在网格里各占整整一行 */
+.folder.wide .item.more,
+.folder.wide .more-hint {
+    grid-column: 1 / -1;
 }
 
 .item {

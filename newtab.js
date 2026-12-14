@@ -9,7 +9,8 @@
  * 新标签页的核心逻辑：
  *   - 通过 chrome.bookmarks 读取书签栏（兼容同步 / 本地双存储模型）
  *   - 每个文件夹渲染成一张带名称的书签列表
- *   - 支持折叠（15 个）和展开（31 个）
+ *   - 超过 10 条的文件夹渲染成整行宽卡，内部横向铺开
+ *   - 支持折叠（普通卡 15 个 / 宽卡 16 个）和展开（31 个）
  *   - 跟随系统深浅色模式
  *   - 整体缩放内容，保证永不出现滚动条
  *
@@ -31,7 +32,7 @@ const BG_DARK = '#3C3C3C';
 /** 浅色模式下的背景色。 */
 const BG_LIGHT = '#FFFFFF';
 
-/** 文件夹折叠时最多显示的书签数。 */
+/** 普通卡片折叠时最多显示的书签数。 */
 const COLLAPSED_MAX = 15;
 
 /**
@@ -39,6 +40,12 @@ const COLLAPSED_MAX = 15;
  * 列表布局下每行一个书签，展开后卡片会比较高，保留原有上限。
  */
 const EXPANDED_MAX = 31;
+
+/** 超过这个条数的书签夹改渲染成整行宽卡，不再挤在一列里。 */
+const WIDE_AFTER = 10;
+
+/** 宽卡折叠时显示的书签数：刚好铺满 4 列 × 4 行。 */
+const WIDE_COLLAPSED_MAX = 16;
 
 /** 持久化设置的默认值，与 storage 里的内容合并使用。 */
 const DEFAULTS = {showBookmarks: false};
@@ -317,13 +324,13 @@ function makeItem(bm) {
  *   - 用 for 循环代替 forEach
  *   - 用 classList.toggle(name, force) 一步到位，避免分支
  */
-function applyExpanded(grid, expanded) {
+function applyExpanded(grid, expanded, collapsedMax = COLLAPSED_MAX) {
     const items = grid.querySelectorAll('a.item');
     const btn = grid.querySelector('button.more');
     const hint = grid.querySelector('.more-hint');
     const total = items.length;
 
-    if (total <= COLLAPSED_MAX) {
+    if (total <= collapsedMax) {
         // 书签很少，不需要切换按钮
         for (let i = 0; i < total; i++) {
             items[i].classList.remove('collapsed');
@@ -333,8 +340,8 @@ function applyExpanded(grid, expanded) {
         return;
     }
 
-    // 阈值：折叠时是 COLLAPSED_MAX，展开时是 EXPANDED_MAX
-    const limit = expanded ? EXPANDED_MAX : COLLAPSED_MAX;
+    // 阈值：折叠时是 collapsedMax（普通卡 15 / 宽卡 16），展开时是 EXPANDED_MAX
+    const limit = expanded ? EXPANDED_MAX : collapsedMax;
 
     for (let i = 0; i < total; i++) {
         items[i].classList.toggle('collapsed', i >= limit);
@@ -353,7 +360,7 @@ function applyExpanded(grid, expanded) {
             hint.hidden = true;
         }
     } else {
-        btn.textContent = `+${total - COLLAPSED_MAX}`;
+        btn.textContent = `+${total - collapsedMax}`;
         hint.hidden = true;
     }
 
@@ -376,7 +383,7 @@ function applyExpanded(grid, expanded) {
  * 同张卡片上重复调用会先取消上一次的动画回调，避免两次
  * 动画的 transitionend 互相干扰。
  */
-function setExpanded(grid, expanded, animate = true) {
+function setExpanded(grid, expanded, animate = true, collapsedMax = COLLAPSED_MAX) {
     const folder = grid.closest('.folder');
     if (!folder) return;
 
@@ -386,7 +393,7 @@ function setExpanded(grid, expanded, animate = true) {
 
     // 不需要动画（首次渲染）：直接应用状态
     if (!animate) {
-        applyExpanded(grid, expanded);
+        applyExpanded(grid, expanded, collapsedMax);
         folder.style.height = '';
         return;
     }
@@ -398,12 +405,12 @@ function setExpanded(grid, expanded, animate = true) {
     folder.classList.add('no-anim');
 
     // 2. 测量目标高度
-    applyExpanded(grid, expanded);
+    applyExpanded(grid, expanded, collapsedMax);
     folder.style.height = 'auto';
     const endHeight = folder.offsetHeight;
 
     // 3. 恢复到起始状态
-    applyExpanded(grid, !expanded);
+    applyExpanded(grid, !expanded, collapsedMax);
     folder.style.height = startHeight + 'px';
 
     // 强制重排，让浏览器把冻结的高度当作过渡的起点
@@ -435,7 +442,7 @@ function setExpanded(grid, expanded, animate = true) {
 
     rafId = requestAnimationFrame(() => {
         rafId = null;
-        applyExpanded(grid, expanded);
+        applyExpanded(grid, expanded, collapsedMax);
         folder.style.height = endHeight + 'px';
     });
 
@@ -453,7 +460,8 @@ function setExpanded(grid, expanded, animate = true) {
  * 性能：所有节点先加入 DocumentFragment，最后一次性 append，
  * 避免每本书签一次 reflow。
  */
-function setupFolder(grid, items) {
+function setupFolder(grid, items, wide = false) {
+    const collapsedMax = wide ? WIDE_COLLAPSED_MAX : COLLAPSED_MAX;
     const frag = document.createDocumentFragment();
 
     for (let i = 0; i < items.length; i++) {
@@ -476,20 +484,20 @@ function setupFolder(grid, items) {
     btn.addEventListener('click', e => {
         e.preventDefault();
 
-        if (items.length <= COLLAPSED_MAX) return;
+        if (items.length <= collapsedMax) return;
 
         const expanded = grid.dataset.expanded === '1';
-        setExpanded(grid, !expanded, true);
+        setExpanded(grid, !expanded, true, collapsedMax);
     });
 
     // 首次渲染不做动画
-    setExpanded(grid, false, false);
+    setExpanded(grid, false, false, collapsedMax);
 }
 
 /** 根据一组书签创建一张文件夹卡片。 */
-function makeFolder(items, order, title = '') {
+function makeFolder(items, order, title = '', wide = false) {
     const section = document.createElement('section');
-    section.className = 'folder';
+    section.className = wide ? 'folder wide' : 'folder';
     // 按顺序错开入场动画，产生层叠效果
     section.style.animationDelay = `${order * 55}ms`;
 
@@ -506,7 +514,7 @@ function makeFolder(items, order, title = '') {
     grid.className = 'folder-items';
     section.appendChild(grid);
 
-    setupFolder(grid, items);
+    setupFolder(grid, items, wide);
     return section;
 }
 
@@ -595,9 +603,10 @@ const COL_GAP = 12;
 const MAX_COLS = 4;
 const CONTENT_MAX_W = 1200;
 
-/** 当前列数和卡片数，resize 时用来判断是否需要重排。 */
+/** 当前列数、卡片总数、参与分列的窄卡数，resize 时用来判断是否需要重排。 */
 let currentCols = 0;
 let renderedCards = 0;
+let renderedNarrow = 0;
 
 /** 上次真正画到页面上的内容签名，用来跳过数据未变的重复渲染。 */
 let renderedSignature = '';
@@ -666,6 +675,7 @@ async function renderBookmarks(options = {}) {
         renderedSignature = '';
         currentCols = 0;
         renderedCards = 0;
+        renderedNarrow = 0;
         requestAnimationFrame(fitContent);
         clearReadTimers();
         scheduleSettleCheck();
@@ -680,34 +690,55 @@ async function renderBookmarks(options = {}) {
         return;
     }
 
-    const cards = [];
-    if (loose) cards.push(makeFolder(loose, cards.length));
-    for (let i = 0; i < groups.length; i++) {
-        const group = groups[i];
-        cards.push(makeFolder(group.items, cards.length, group.title));
+    // 超过 WIDE_AFTER 条的书签夹算「长列表」：渲染成整行宽卡；
+    // 其余卡片继续按列瀑布流排在上面。
+    const entries = [];
+    if (loose) entries.push({items: loose, title: ''});
+    for (let i = 0; i < groups.length; i++) entries.push(groups[i]);
+
+    const narrow = [];
+    const wide = [];
+    for (let i = 0; i < entries.length; i++) {
+        if (entries[i].items.length > WIDE_AFTER) wide.push(entries[i]);
+        else narrow.push(entries[i]);
     }
+
+    let order = 0;
+    const parts = [];
 
     // 分列：先铺满各列，再往当前最矮的列追加，避免行与行之间留空
-    const cols = columnCount(cards.length);
-    const frag = document.createDocumentFragment();
-    const columns = [];
-    const heights = [];
+    const cols = narrow.length ? columnCount(narrow.length) : 0;
 
-    for (let c = 0; c < cols; c++) {
-        const col = document.createElement('div');
-        col.className = 'column';
-        columns.push(col);
-        heights.push(0);
-        frag.appendChild(col);
+    if (narrow.length) {
+        const columnsBlock = document.createElement('div');
+        columnsBlock.className = 'columns';
+        const columns = [];
+        const heights = [];
+
+        for (let c = 0; c < cols; c++) {
+            const col = document.createElement('div');
+            col.className = 'column';
+            columns.push(col);
+            heights.push(0);
+            columnsBlock.appendChild(col);
+        }
+
+        for (let i = 0; i < narrow.length; i++) {
+            const card = makeFolder(narrow[i].items, order++, narrow[i].title);
+            let best = 0;
+            for (let c = 1; c < cols; c++) {
+                if (heights[c] < heights[best]) best = c;
+            }
+            columns[best].appendChild(card);
+            heights[best] += estimateCardHeight(card);
+        }
+
+        parts.push(columnsBlock);
     }
 
-    for (let i = 0; i < cards.length; i++) {
-        let best = 0;
-        for (let c = 1; c < cols; c++) {
-            if (heights[c] < heights[best]) best = c;
-        }
-        columns[best].appendChild(cards[i]);
-        heights[best] += estimateCardHeight(cards[i]);
+    // 宽卡统一排在网格下方，保证每一行都是完整的横向列表
+    for (let i = 0; i < wide.length; i++) {
+        parts.push(makeFolder(wide[i].items, order++, wide[i].title, true));
     }
 
     // 第一次画出内容：保留入场动画。
@@ -716,12 +747,13 @@ async function renderBookmarks(options = {}) {
     const isFirstPaint = !renderedCards;
 
     currentCols = cols;
-    renderedCards = cards.length;
+    renderedCards = entries.length;
+    renderedNarrow = narrow.length;
     renderedSignature = signature;
 
     // 一次性替换全部内容：清空 + 插入，只触发一次 reflow
     content.textContent = '';
-    content.appendChild(frag);
+    for (let i = 0; i < parts.length; i++) content.appendChild(parts[i]);
 
     // settled 必须在插入后的同一个任务里设置：这一帧的样式计算就会带上它。
     // 首次渲染不设，rise 正常播放；后续重建设上，避免重放动画。
@@ -786,6 +818,7 @@ async function apply() {
         renderedSignature = '';
         currentCols = 0;
         renderedCards = 0;
+        renderedNarrow = 0;
         // 关掉开关后不再补读；同时让还在路上的渲染作废
         cancelRetries();
         renderSeq++;
@@ -849,8 +882,8 @@ async function apply() {
     window.addEventListener('resize', () => {
         clearTimeout(resizeTimer);
         resizeTimer = setTimeout(() => {
-            if (settings.showBookmarks && renderedCards &&
-                columnCount(renderedCards) !== currentCols) {
+            if (settings.showBookmarks && renderedNarrow &&
+                columnCount(renderedNarrow) !== currentCols) {
                 // 列数变了必须重排：数据没变也要重绘
                 renderBookmarks({force: true});
             } else {
